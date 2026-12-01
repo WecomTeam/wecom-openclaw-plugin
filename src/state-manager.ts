@@ -86,7 +86,8 @@ export function setWeComWebSocket(accountId: string, client: WSClient): void {
 /**
  * 删除指定账户的 WSClient 实例
  */
-export function deleteWeComWebSocket(accountId: string): void {
+export function deleteWeComWebSocket(accountId: string, expectedClient?: WSClient): void {
+  if (expectedClient && shared.wsClientInstances.get(accountId) !== expectedClient) return;
   shared.wsClientInstances.delete(accountId);
 }
 

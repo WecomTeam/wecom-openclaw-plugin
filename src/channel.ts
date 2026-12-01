@@ -26,6 +26,15 @@ import { sendText as sendAgentText, sendMedia as sendAgentMedia, uploadMedia as 
 import { startWebhookGateway, stopWebhookGateway } from "./webhook/index.js";
 import type { ResolvedWebhookAccount, WebhookGatewayContext } from "./webhook/index.js";
 
+function hasBotCredentials(account: ResolvedWeComAccount): boolean {
+  return Boolean(account.botId?.trim() && account.secret?.trim());
+}
+
+function isBotWebSocketConnected(accountId: string): boolean {
+  // The monitor registers the client after successful authentication.
+  return getWeComWebSocket(accountId)?.isConnected === true;
+}
+
 /**
  * 使用 SDK 的 sendMessage 主动发送企业微信消息
  * 优先 Bot WebSocket，不可用时自动回退到 Agent HTTP API
@@ -454,20 +463,22 @@ export const wecomPlugin: ChannelPlugin<ResolvedWeComAccount> = {
       lastStopAt: snapshot.lastStopAt ?? null,
       lastError: snapshot.lastError ?? null,
     }),
-    probeAccount: async () => {
-      return {ok: true, status: 200};
+    probeAccount: async ({ account }) => {
+      if (hasBotCredentials(account) && !isBotWebSocketConnected(account.accountId)) {
+        return { ok: false, status: 503, error: "WeCom Bot WebSocket is not connected and authenticated" };
+      }
+      return { ok: true, status: 200 };
     },
     buildAccountSnapshot: ({account, runtime}) => {
-      const configured = Boolean(
-        account.botId?.trim() &&
-        account.secret?.trim()
-      ) || Boolean(account.agent?.configured);
+      const botConfigured = hasBotCredentials(account);
+      const configured = botConfigured || Boolean(account.agent?.configured);
       return {
         accountId: account.accountId,
         name: account.name,
         enabled: account.enabled,
         configured,
         running: runtime?.running ?? false,
+        ...(botConfigured ? { connected: isBotWebSocketConnected(account.accountId) } : {}),
         lastStartAt: runtime?.lastStartAt ?? null,
         lastStopAt: runtime?.lastStopAt ?? null,
         lastError: runtime?.lastError ?? null,
@@ -536,8 +547,7 @@ export const wecomPlugin: ChannelPlugin<ResolvedWeComAccount> = {
       
 
       // ── Bot WebSocket 监听（需要 botId + secret）──────────────────
-      const hasBotCredentials = Boolean(account.botId?.trim() && account.secret?.trim());
-      if (hasBotCredentials) {
+      if (hasBotCredentials(account)) {
         return monitorWeComProvider({
           account,
           config: ctx.cfg,

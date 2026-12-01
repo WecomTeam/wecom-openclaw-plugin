@@ -56,6 +56,7 @@ import { getDefaultMediaLocalRoots, resolveStateDir } from "./openclaw-compat.js
 import { getWeComRuntime } from "./runtime.js";
 import {
   setWeComWebSocket,
+  deleteWeComWebSocket,
   setMessageState,
   deleteMessageState,
   setReqIdForChat,
@@ -972,6 +973,7 @@ export async function monitorWeComProvider(options: WeComMonitorOptions): Promis
 
     // 监听断开事件
     wsClient.on("disconnected", (reason) => {
+      deleteWeComWebSocket(account.accountId, wsClient);
       runtime.log?.(`[${account.accountId}] WebSocket disconnected: ${reason}`);
     });
 
