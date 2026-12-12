@@ -164,6 +164,15 @@ openclaw gateway restart
 | `channels.wecom.secret` | 企业微信机器人 secret | — | — |
 | `channels.wecom.websocketUrl` | WebSocket 端点 | — | `wss://openws.work.weixin.qq.com` |
 | `channels.wecom.sendThinkingMessage` | 发送"思考中"占位消息 | `true` / `false` | `true` |
+| `channels.wecom.dmBatchWindowMs` | 私聊文字与文件最长合并等待时间（毫秒） | 正整数，`0` 关闭 | `0` |
+| `channels.wecom.longReplyNoticeAfterMs` | 从任务派发到发送提示并结束流式等待的时间（毫秒） | 正整数，`0` 关闭 | `0` |
+| `channels.wecom.longReplyNoticeText` | 任务继续运行时显示的提示语 | — | 内置提示语 |
+
+将 `channels.wecom.accounts.<id>.dmBatchWindowMs` 设为 `10000`，该账号最多等待 10 秒。首条普通私聊文字或文件到达时开始计时，同类消息不续时。文字和文件以任意顺序到齐即合并入队，后续消息进入下一轮。命令和引用消息单独处理，群聊不合并。
+
+私聊单独发送 `/stop` 可立即中断当前轮。没有运行任务时可取消仍在等待合并的消息，其他已排队的请求会保留。
+
+将 `longReplyNoticeAfterMs` 设为 `240000`，任务派发 4 分钟后若仍在运行，机器人会发送提示并结束流式等待，完成后主动向原会话发送结果。提示时间应短于企微流式等待窗口。两个提示设置均可按账号覆盖。
 
 #### Webhook 模式（`connectionMode: "webhook"`）
 
