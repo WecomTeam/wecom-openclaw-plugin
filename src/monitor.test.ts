@@ -113,12 +113,27 @@ test.each(["thinking", "finish"])("stream expires at %s: send failure once via m
   ws.replyStream.mockRejectedValueOnce({ errcode: 846608 });
   ws.sendMediaMessage.mockRejectedValueOnce(new Error(`raw error: ${remote}`));
   await reply({ mediaUrls: [remote] });
+  expect(ws.uploadMedia).toHaveBeenCalledTimes(1);
+  expect(ws.sendMediaMessage).toHaveBeenCalledTimes(1);
   expect(ws.replyStream).toHaveBeenCalledTimes(stage === "finish" ? 2 : 1);
   expect(ws.sendMessage).toHaveBeenCalledExactlyOnceWith("user", {
     msgtype: "markdown",
     markdown: { content: expect.stringContaining("文件发送失败") },
   });
   expect(ws.sendMessage.mock.calls[0][1].markdown.content).not.toMatch(/example\.invalid|secret|raw error/);
+});
+
+test("mixed delivery falls back once without re-uploading when the final frame expires", async () => {
+  ws.replyStream.mockResolvedValueOnce({}).mockRejectedValueOnce({ errcode: 846608 });
+  ws.sendMediaMessage.mockRejectedValueOnce(new Error(`failed: ${remote}`));
+  await reply({ mediaUrls: [remote, local] });
+  expect(ws.uploadMedia).toHaveBeenCalledTimes(2);
+  expect(ws.sendMediaMessage).toHaveBeenCalledTimes(2);
+  expect(ws.sendMessage).toHaveBeenCalledExactlyOnceWith("user", {
+    msgtype: "markdown",
+    markdown: { content: expect.stringContaining("文件发送失败") },
+  });
+  expect(ws.sendMessage.mock.calls[0][1].markdown.content).not.toContain(remote);
 });
 
 test("a batch setup error does not expose the exception", async () => {
@@ -131,6 +146,7 @@ test("a batch setup error does not expose the exception", async () => {
 test("partial success keeps the failure summary", async () => {
   ws.sendMediaMessage.mockRejectedValueOnce(new Error("failed"));
   await reply({ mediaUrls: [remote, local] });
+  expect(ws.uploadMedia).toHaveBeenCalledTimes(2);
   expect(ws.sendMediaMessage).toHaveBeenCalledTimes(2);
   expect(ws.replyStream.mock.calls.at(-1)?.[2]).toContain("文件发送失败");
   expect(ws.replyStream.mock.calls.at(-1)?.[2]).not.toContain(remote);
