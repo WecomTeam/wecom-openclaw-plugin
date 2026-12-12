@@ -10,6 +10,7 @@
 import type { WeComMediaType, WSClient, WsFrameHeaders } from "@wecom/aibot-node-sdk";
 import {
   loadOutboundMediaFromUrl,
+  MediaSizeLimitError,
   detectMime,
   type WebMediaResult,
 } from "./openclaw-compat.js";
@@ -311,6 +312,9 @@ function mimeToExtension(mime: string): string {
 
 /** uploadAndSendMedia 的参数 */
 export interface UploadAndSendMediaOptions {
+  /** 上传完成后、发起可见发送前交由宿主检查发送权限 */
+  onPlatformSendDispatch?: () => Promise<void>;
+  assertDirectAdapterHandoff?: () => void;
   /** WSClient 实例 */
   wsClient: WSClient;
   /** 媒体文件的 URL 或本地路径 */
@@ -341,6 +345,10 @@ export interface UploadAndSendMediaResult {
   downgraded?: boolean;
   /** 降级说明 */
   downgradeNote?: string;
+  /** 区分发送前失败与已尝试发送但未获确认 */
+  failureStage?: "load" | "upload" | "send";
+  /** SDK 以非零 errcode 的回执帧拒绝发送 */
+  sendErrorCode?: number;
   /** 错误信息 */
   error?: string;
 }
@@ -356,6 +364,7 @@ export async function uploadAndSendMedia(
   options: UploadAndSendMediaOptions,
 ): Promise<UploadAndSendMediaResult> {
   const { wsClient, mediaUrl, chatId, mediaLocalRoots, log, errorLog } = options;
+  let stage: "load" | "upload" | "handoff" | "send" = "load";
 
   try {
     // 1. 加载媒体文件
@@ -381,6 +390,7 @@ export async function uploadAndSendMedia(
     const finalType = sizeCheck.finalType;
 
     // 4. 分片上传获取 media_id
+    stage = "upload";
     const uploadResult = await wsClient.uploadMedia(media.buffer, {
       type: finalType,
       filename: media.fileName,
@@ -388,8 +398,13 @@ export async function uploadAndSendMedia(
     log?.(`[wecom] Media uploaded: media_id=${uploadResult.media_id}, type=${finalType}`);
 
     // 5. 统一通过 aibot_send_msg 主动发送媒体消息
+    stage = "handoff";
+    await options.onPlatformSendDispatch?.();
+    options.assertDirectAdapterHandoff?.();
+    stage = "send";
     const result = await wsClient.sendMediaMessage(chatId, finalType, uploadResult.media_id);
-    const messageId = result?.headers?.req_id ?? `wecom-media-${Date.now()}`;
+    const messageId = result?.headers?.req_id;
+    if (!messageId) throw new Error("Missing WeCom media ACK");
     log?.(`[wecom] Media sent via sendMediaMessage: chatId=${chatId}, type=${finalType}`);
 
     return {
@@ -400,10 +415,18 @@ export async function uploadAndSendMedia(
       downgradeNote: sizeCheck.downgradeNote,
     };
   } catch (err) {
+    if (stage === "handoff") throw err;
+    if (stage === "load" && err instanceof MediaSizeLimitError) {
+      return { ok: false, rejected: true, rejectReason: "文件大小超过了企业微信允许的最大限制 20MB。" };
+    }
+    const code = stage === "send" && err && typeof err === "object" && "errcode" in err
+      ? err.errcode : undefined;
     const errMsg = String(err);
     errorLog?.(`[wecom] Failed to upload/send media: url=${mediaUrl}, error=${errMsg}`);
     return {
       ok: false,
+      failureStage: stage,
+      sendErrorCode: typeof code === "number" && code !== 0 ? code : undefined,
       error: errMsg,
     };
   }

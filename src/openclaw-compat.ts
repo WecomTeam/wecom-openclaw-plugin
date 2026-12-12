@@ -29,6 +29,8 @@ export type WebMediaResult = {
   fileName?: string;
 };
 
+export class MediaSizeLimitError extends Error {}
+
 export type OutboundMediaLoadOptions = {
   maxBytes?: number;
   mediaLocalRoots?: readonly string[];
@@ -251,7 +253,7 @@ async function fetchRemoteMedia(
 
   const buffer = Buffer.from(await res.arrayBuffer());
   if (maxBytes && buffer.length > maxBytes) {
-    throw new Error(`Media from ${url} exceeds max size (${buffer.length} > ${maxBytes})`);
+    throw new MediaSizeLimitError(`Remote media exceeds max size (${buffer.length} > ${maxBytes})`);
   }
 
   const headerMime = res.headers.get("content-type")?.split(";")?.[0]?.trim();
@@ -347,7 +349,7 @@ async function loadOutboundMediaFromUrlFallback(
   }
 
   if (maxBytes && data.length > maxBytes) {
-    throw new Error(`Local media exceeds max size (${data.length} > ${maxBytes})`);
+    throw new MediaSizeLimitError(`Local media exceeds max size (${data.length} > ${maxBytes})`);
   }
 
   const mime = await detectMimeFallback({ buffer: data, filePath: mediaUrl });

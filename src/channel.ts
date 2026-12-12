@@ -18,7 +18,7 @@ import {
   hasMultiAccounts,
 } from "./accounts.js";
 import type { WeComMultiAccountConfig } from "./accounts.js";
-import { CHANNEL_ID, TEXT_CHUNK_LIMIT, WEBHOOK_PATHS } from "./const.js";
+import { ABSOLUTE_MAX_BYTES, CHANNEL_ID, TEXT_CHUNK_LIMIT, WEBHOOK_PATHS } from "./const.js";
 import { uploadAndSendMedia } from "./media-uploader.js";
 import { registerAgentWebhookTarget, deregisterAgentWebhookTarget } from "./agent/webhook.js";
 import { resolveWecomTarget } from "./target.js";
@@ -91,6 +91,53 @@ async function sendWeComMessage({
     messageId: `agent-${Date.now()}`,
     chatId,
   };
+}
+
+// 旧版 SDK 没有发送阶段回调和专用错误类型。
+type MediaReceipt = { channel: typeof CHANNEL_ID; messageId: string; chatId: string };
+type MediaHooks = {
+  onPlatformSendDispatch?: () => Promise<void>;
+  assertDirectAdapterHandoff?: () => void;
+  onDeliveryResult?: (result: MediaReceipt) => Promise<void> | void;
+};
+
+async function mediaNotDispatched(message: string, retryable = true): Promise<never> {
+  const sdk = await import("openclaw/plugin-sdk/error-runtime").catch(() => undefined);
+  if (sdk && "PlatformMessageNotDispatchedError" in sdk) {
+    const NotDispatched = sdk.PlatformMessageNotDispatchedError as new (
+      message: string, options: { cause: undefined; retryable: boolean },
+    ) => Error;
+    throw new NotDispatched(message, { cause: undefined, retryable });
+  }
+  throw new Error(message);
+}
+
+// 文件已确认。后续文字独立投递，不能用文字回执覆盖文件或因说明失败重发文件。
+async function finishMedia(
+  receipt: MediaReceipt,
+  hooks: MediaHooks,
+  sendText: (content: string) => Promise<unknown>,
+  caption: string,
+  downgradeNote?: string,
+) {
+  if (!caption && !downgradeNote) return receipt;
+  await hooks.onDeliveryResult?.(receipt);
+  const meta: Record<string, boolean> = {};
+  for (const [kind, content] of [
+    ["caption", caption],
+    ["downgradeNote", downgradeNote && `ℹ️ ${downgradeNote}`],
+  ] as const) {
+    if (!content) continue;
+    try {
+      await hooks.onPlatformSendDispatch?.();
+      hooks.assertDirectAdapterHandoff?.();
+      await sendText(content);
+    } catch {
+      meta[`${kind}Failed`] = true;
+      console.warn(`[wecom-outbound] Media acknowledged, ${kind} send failed`);
+    }
+  }
+  return Object.keys(meta).length ? { ...receipt, meta } : receipt;
 }
 
 // 企业微信频道元数据
@@ -317,7 +364,9 @@ export const wecomPlugin: ChannelPlugin<ResolvedWeComAccount> = {
     sendText: async ({to, text, accountId, cfg}) => {
       return sendWeComMessage({to, content: text, accountId: accountId ?? undefined, cfg});
     },
-    sendMedia: async ({to, text, mediaUrl, mediaLocalRoots, accountId, cfg}) => {
+    sendMedia: async (ctx) => {
+      const { to, text, mediaUrl, mediaLocalRoots, accountId, cfg } = ctx;
+      const hooks = ctx as MediaHooks;
       const resolvedAccountId = accountId ?? DEFAULT_ACCOUNT_ID;
       const channelPrefix = new RegExp(`^${CHANNEL_ID}:`, "i");
       const chatId = to.replace(channelPrefix, "");
@@ -335,31 +384,29 @@ export const wecomPlugin: ChannelPlugin<ResolvedWeComAccount> = {
           mediaUrl,
           chatId,
           mediaLocalRoots,
+          onPlatformSendDispatch: hooks.onPlatformSendDispatch,
+          assertDirectAdapterHandoff: hooks.assertDirectAdapterHandoff,
         });
 
         if (result.rejected) {
-          return sendWeComMessage({to, content: `⚠️ ${result.rejectReason}`, accountId: resolvedAccountId, cfg});
+          return mediaNotDispatched(result.rejectReason ?? "WeCom media rejected", false);
         }
-
-        if (!result.ok) {
-          const fallbackContent = text
-            ? `${text}\n📎 ${mediaUrl}`
-            : `📎 ${mediaUrl}`;
-          return sendWeComMessage({to, content: fallbackContent, accountId: resolvedAccountId, cfg});
+        if (result.failureStage === "load" || result.failureStage === "upload") {
+          return mediaNotDispatched(`WeCom media ${result.failureStage} failed`);
         }
-
-        if (text) {
-          await sendWeComMessage({to, content: text, accountId: resolvedAccountId, cfg});
+        if (result.sendErrorCode !== undefined) {
+          throw new Error(`WeCom media send rejected (errcode=${result.sendErrorCode})`);
         }
-        if (result.downgradeNote) {
-          await sendWeComMessage({to, content: `ℹ️ ${result.downgradeNote}`, accountId: resolvedAccountId, cfg});
+        if (!result.ok || !result.messageId) {
+          throw new Error("WeCom media delivery unconfirmed");
         }
-
-        return {
-          channel: CHANNEL_ID,
-          messageId: result.messageId!,
-          chatId,
-        };
+        return finishMedia(
+          { channel: CHANNEL_ID, messageId: result.messageId, chatId },
+          hooks,
+          (content) => sendWeComMessage({ to, content, accountId: resolvedAccountId, cfg }),
+          text,
+          result.downgradeNote,
+        );
       }
 
       // ── 回退到 Agent HTTP API ──
@@ -375,48 +422,41 @@ export const wecomPlugin: ChannelPlugin<ResolvedWeComAccount> = {
         );
       }
 
-      // Agent 模式：文本 fallback（Agent HTTP API 不支持直接发 mediaUrl，需先上传）
       const target = resolveWecomTarget(chatId);
       if (!target) {
         throw new Error(`Cannot resolve outbound target from "${to}"`);
       }
 
-      console.log(`[wecom-outbound] Bot WS unavailable, sending media via Agent HTTP API to ${JSON.stringify(target)}`);
-
-      // 尝试下载并上传媒体到企微
+      let mediaId: string;
       try {
-        const mediaResponse = await fetch(mediaUrl);
-        if (mediaResponse.ok) {
-          const buffer = Buffer.from(await mediaResponse.arrayBuffer());
-          const filename = mediaUrl.split('/').pop() || 'file.bin';
-          const mediaId = await uploadAgentMedia({
-            agent,
-            type: 'file',
-            buffer,
-            filename,
-          });
-          await sendAgentMedia({
-            agent,
-            toUser: target.touser,
-            toParty: target.toparty,
-            toTag: target.totag,
-            chatId: target.chatid,
-            mediaId,
-            mediaType: 'file',
-          });
-          if (text) {
-            await sendAgentText({ agent, toUser: target.touser, toParty: target.toparty, toTag: target.totag, chatId: target.chatid, text });
-          }
-          return { channel: CHANNEL_ID, messageId: `agent-media-${Date.now()}`, chatId };
+        const response = await fetch(mediaUrl);
+        if (!response.ok) return mediaNotDispatched("WeCom media download failed");
+        const buffer = Buffer.from(await response.arrayBuffer());
+        if (buffer.length > ABSOLUTE_MAX_BYTES) {
+          return mediaNotDispatched("WeCom media exceeds 20MB", false);
         }
-      } catch (err) {
-        console.warn(`[wecom-outbound] Agent media upload failed, falling back to text:`, err);
+        const filename = new URL(mediaUrl).pathname.split("/").pop() || "file.bin";
+        mediaId = await uploadAgentMedia({ agent, type: "file", buffer, filename });
+      } catch {
+        return mediaNotDispatched("WeCom media download or upload failed");
       }
 
-      // 媒体上传失败，降级为文本 + URL
-      const fallbackContent = text ? `${text}\n📎 ${mediaUrl}` : `📎 ${mediaUrl}`;
-      await sendAgentText({ agent, toUser: target.touser, toParty: target.toparty, toTag: target.totag, chatId: target.chatid, text: fallbackContent });
-      return { channel: CHANNEL_ID, messageId: `agent-${Date.now()}`, chatId };
+      const recipient = {
+        agent, toUser: target.touser, toParty: target.toparty, toTag: target.totag, chatId: target.chatid,
+      };
+      await hooks.onPlatformSendDispatch?.();
+      hooks.assertDirectAdapterHandoff?.();
+      try {
+        await sendAgentMedia({ ...recipient, mediaId, mediaType: "file" });
+      } catch {
+        throw new Error("WeCom media delivery unconfirmed");
+      }
+      return finishMedia(
+        { channel: CHANNEL_ID, messageId: `agent-media-${Date.now()}`, chatId },
+        hooks,
+        (content) => sendAgentText({ ...recipient, text: content }),
+        text,
+      );
     },
   },
   status: {
