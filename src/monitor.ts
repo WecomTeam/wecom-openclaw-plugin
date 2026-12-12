@@ -163,17 +163,14 @@ async function getExtendedMediaLocalRoots(config?: WeComConfig): Promise<string[
  *
  * 使用纯文本而非 markdown 格式，因为 replyStream 只支持纯文本。
  */
-function buildMediaErrorSummary(
-  mediaUrl: string,
-  result: { rejectReason?: string; error?: string },
-): string {
+function buildMediaErrorSummary(result: { rejectReason?: string; error?: string }): string {
   if (result.error?.includes("LocalMediaAccessError")) {
-    return `⚠️ 文件发送失败：没有权限访问路径 ${mediaUrl}\n请在 openclaw.json 的 mediaLocalRoots 中添加该路径的父目录后重启生效。`;
+    return "⚠️ 文件发送失败：没有权限访问该文件，请联系管理员检查 mediaLocalRoots 配置。";
   }
   if (result.rejectReason) {
     return `⚠️ 文件发送失败：${result.rejectReason}`;
   }
-  return `⚠️ 文件发送失败：无法处理文件 ${mediaUrl}，请稍后再试。`;
+  return "⚠️ 文件发送失败：无法处理该文件，请稍后再试。";
 }
 
 // ============================================================================
@@ -395,7 +392,7 @@ async function sendMediaBatch(ctx: DeliverContext, mediaUrls: string[]): Promise
         `[wecom] Media send failed: url=${mediaUrl}, reason=${result.rejectReason || result.error}`,
       );
       // 收集错误摘要，后续在 finishThinkingStream 中直接替换 thinking 流展示给用户
-      const summary = buildMediaErrorSummary(mediaUrl, result);
+      const summary = buildMediaErrorSummary(result);
       state.mediaErrorSummary = state.mediaErrorSummary
         ? `${state.mediaErrorSummary}\n\n${summary}`
         : summary;
@@ -415,8 +412,8 @@ async function sendMediaBatch(ctx: DeliverContext, mediaUrls: string[]): Promise
  * 关闭策略（按优先级）：
  * 1. 有可见文本 → 用完整文本关闭
  * 2. 有模板卡片发送成功 → "📋 卡片消息已发送。"
- * 3. 有媒体成功发送（通过 deliver 回调） → 用友好提示"文件已发送"
- * 4. 媒体发送失败 → 直接用错误摘要替换 thinking
+ * 3. 有媒体发送失败（包括全部失败） → 显示错误摘要
+ * 4. 媒体全部发送成功 → 提示"文件已发送"
  *
  * 降级策略：
  * - 当 streamExpired=true（errcode 846608）时，流式通道已不可用（>6分钟），
@@ -429,21 +426,16 @@ async function finishThinkingStream(ctx: DeliverContext): Promise<void> {
   const { wsClient, frame, state, runtime } = ctx;
   const body = frame.body as MessageBody;
   const chatId = body.chatid || body.from.userid;
-  const visibleText = state.accumulatedText;
 
-  let finishText: string = state.accumulatedText;
-  if (visibleText) {
+  let finishText = "";
+  if (state.accumulatedText) {
     finishText = state.accumulatedText;
   } else if (state.hasTemplateCard) {
     finishText = "📋 卡片消息已发送。";
+  } else if (state.hasMediaFailed) {
+    finishText = state.mediaErrorSummary || "⚠️ 文件发送失败，请稍后再试。";
   } else if (state.hasMedia) {
-    if (state.hasMediaFailed && state.mediaErrorSummary) {
-      finishText = finishText
-        ? `${finishText}\n\n${state.mediaErrorSummary}`
-        : state.mediaErrorSummary;
-    } else if (!finishText) {
-      finishText = "📎 文件已发送，请查收。";
-    }
+    finishText = "📎 文件已发送，请查收。";
   }
 
   // 兜底：本轮无任何可见产出（无文本/媒体/卡片，常见于"只发文件未带指令"
@@ -598,10 +590,10 @@ async function routeAndDispatchMessage(params: {
               await sendMediaBatch(ctx, mediaUrls);
             } catch (mediaErr) {
               // sendMediaBatch 内部异常（如 getDefaultMediaLocalRoots 不可用等）
-              // 必须标记 state，否则 finishThinkingStream 会显示"处理完成"误导用户
+              // 仅在日志中记录异常详情，避免泄露本地路径或敏感 URL
               state.hasMediaFailed = true;
               const errMsg = String(mediaErr);
-              const summary = `⚠️ 文件发送失败：内部处理异常，请升级 openclaw 到最新版本后重试。\n错误详情：${errMsg}`;
+              const summary = "⚠️ 文件发送失败：内部处理异常，请稍后再试。";
               state.mediaErrorSummary = state.mediaErrorSummary
                 ? `${state.mediaErrorSummary}\n\n${summary}`
                 : summary;
