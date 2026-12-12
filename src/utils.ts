@@ -39,6 +39,12 @@ export interface WeComConfig {
   groups?: Record<string, WeComGroupConfig>;
   /** 是否发送"思考中"消息，默认为 true */
   sendThinkingMessage?: boolean;
+  /** 私聊文字和文件的最长合并等待时间（毫秒），默认关闭。 */
+  dmBatchWindowMs?: number;
+  /** 任务派发后发送长任务提示的时间（毫秒），默认关闭。 */
+  longReplyNoticeAfterMs?: number;
+  /** 提前结束流式等待时显示的文案。 */
+  longReplyNoticeText?: string;
   /** 额外允许访问的本地媒体路径白名单（支持 ~ 表示 home 目录），如 ["~/Downloads", "~/Documents"] */
   mediaLocalRoots?: string[];
   /** Agent 模式配置（自建应用） */
@@ -160,6 +166,15 @@ export function setWeComAccount(
       : {}),
     ...(account.sendThinkingMessage !== undefined || existing?.sendThinkingMessage !== undefined
       ? { sendThinkingMessage: account.sendThinkingMessage ?? existing?.sendThinkingMessage }
+      : {}),
+    ...(account.dmBatchWindowMs !== undefined || existing?.dmBatchWindowMs !== undefined
+      ? { dmBatchWindowMs: account.dmBatchWindowMs ?? existing?.dmBatchWindowMs }
+      : {}),
+    ...(account.longReplyNoticeAfterMs !== undefined || existing?.longReplyNoticeAfterMs !== undefined
+      ? { longReplyNoticeAfterMs: account.longReplyNoticeAfterMs ?? existing?.longReplyNoticeAfterMs }
+      : {}),
+    ...(account.longReplyNoticeText !== undefined || existing?.longReplyNoticeText !== undefined
+      ? { longReplyNoticeText: account.longReplyNoticeText ?? existing?.longReplyNoticeText }
       : {}),
   };
 

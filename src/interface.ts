@@ -46,6 +46,8 @@ export interface MessageState {
   // deliverCalled?: boolean;
   /** 流式回复是否已过期（errcode 846608，>6分钟），需降级为主动发送 */
   streamExpired?: boolean;
+  /** 已用长任务提示结束流式回复，最终结果改走主动发送。 */
+  streamClosedForNotice?: boolean;
   /** 是否已成功发送过模板卡片 */
   hasTemplateCard?: boolean;
 }

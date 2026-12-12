@@ -164,6 +164,15 @@ The plugin supports two connection modes that can be used independently or toget
 | `channels.wecom.secret` | WeCom bot secret | — | — |
 | `channels.wecom.websocketUrl` | WebSocket endpoint | — | `wss://openws.work.weixin.qq.com` |
 | `channels.wecom.sendThinkingMessage` | Send "thinking" placeholder | `true` / `false` | `true` |
+| `channels.wecom.dmBatchWindowMs` | Maximum wait for text and file callbacks in a direct chat (ms) | Positive integer, or `0` to disable | `0` |
+| `channels.wecom.longReplyNoticeAfterMs` | Delay from dispatch to closing the stream with a notice (ms) | Positive integer, or `0` to disable | `0` |
+| `channels.wecom.longReplyNoticeText` | Text shown while the task continues | — | Built-in notice |
+
+Set `channels.wecom.accounts.<id>.dmBatchWindowMs` to `10000` to wait up to ten seconds for a direct message and its file. The first plain text or file starts a fixed window. When both arrive in either order, the plugin queues them immediately as one turn. Later messages start a new window. Commands and quotes stay separate. Group messages bypass batching.
+
+Send `/stop` by itself in a direct chat to interrupt the current turn, or cancel a pending batch when no turn is active. This does not clear other queued turns.
+
+Set `longReplyNoticeAfterMs` to `240000` to close the stream with a notice if the task is still running after four minutes. The bot sends the final result as a new message in the original chat. Choose a delay shorter than the stream lifetime. Both notice settings support per-account overrides.
 
 #### Webhook Mode (`connectionMode: "webhook"`)
 

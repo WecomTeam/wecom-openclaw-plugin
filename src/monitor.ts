@@ -52,6 +52,7 @@ import { uploadAndSendMedia } from "./media-uploader.js";
 import { parseMessageContent, type MessageBody } from "./message-parser.js";
 import { sendWeComReply, sendWeComReplyNonBlocking, StreamExpiredError } from "./message-sender.js";
 import { enqueueWeComChatTask } from "./chat-queue.js";
+import { createLongReplyNotice } from "./long-reply-notice.js";
 import { getDefaultMediaLocalRoots, resolveStateDir } from "./openclaw-compat.js";
 import { getWeComRuntime } from "./runtime.js";
 import {
@@ -367,7 +368,7 @@ async function sendThinkingReply(params: {
  * replyMedia（被动回复）无法覆盖 replyStream 发出的 thinking 流式消息，
  * 因此所有媒体统一走 aibot_send_msg 主动发送。
  */
-async function sendMediaBatch(ctx: DeliverContext, mediaUrls: string[]): Promise<void> {
+async function sendMediaBatch(ctx: DeliverContext, mediaUrls: string[], signal?: AbortSignal): Promise<void> {
   const { wsClient, frame, state, account, runtime } = ctx;
   const body = frame.body as MessageBody;
   const chatId = body.chatid || body.from.userid;
@@ -378,6 +379,7 @@ async function sendMediaBatch(ctx: DeliverContext, mediaUrls: string[]): Promise
   );
 
   for (const mediaUrl of mediaUrls) {
+    if (signal?.aborted) return;
     const result = await uploadAndSendMedia({
       wsClient,
       mediaUrl,
@@ -450,14 +452,14 @@ async function finishThinkingStream(ctx: DeliverContext): Promise<void> {
   // 的消息被 agent 当作上下文读取后不单独回复）。此时若已开启过 thinking 流，
   // 必须发送一个含可见字符的 finish 帧关闭它，否则该消息会一直 loading。
   // 注意：企微会忽略纯空格等不可见内容，必须用可见字符才能真正关闭。
-  if (!finishText && state.streamId) {
+  if (!finishText && state.streamId && !state.streamClosedForNotice) {
     finishText = "✅ 已收到";
   }
 
   if (finishText) {
     // 尝试流式发送；若已知过期或发送时发现过期，统一降级为主动发送
-    let expired = state.streamExpired;
-    if (!expired) {
+    let sendProactively = state.streamExpired || state.streamClosedForNotice;
+    if (!sendProactively) {
       try {
         await sendWeComReply({
           wsClient,
@@ -469,14 +471,18 @@ async function finishThinkingStream(ctx: DeliverContext): Promise<void> {
         });
       } catch (err) {
         if (err instanceof StreamExpiredError) {
-          expired = true;
+          sendProactively = true;
         } else {
           throw err;
         }
       }
     }
-    if (expired) {
-      runtime.log?.(`[wecom] Stream expired, sending final text via sendMessage (proactive)`);
+    if (sendProactively) {
+      runtime.log?.(
+        state.streamClosedForNotice
+          ? "[wecom] Sending the long reply result via sendMessage (proactive)"
+          : "[wecom] Stream expired, sending final text via sendMessage (proactive)",
+      );
       await wsClient.sendMessage(chatId, {
         msgtype: "markdown",
         markdown: { content: finishText },
@@ -501,6 +507,7 @@ async function routeAndDispatchMessage(params: {
   state: MessageState;
   runtime: RuntimeEnv;
   onCleanup: () => void;
+  signal?: AbortSignal;
 }): Promise<void> {
   const {
     ctxPayload,
@@ -515,20 +522,35 @@ async function routeAndDispatchMessage(params: {
     state,
     runtime,
     onCleanup,
+    signal,
   } = params;
   const core = getWeComRuntime();
   const ctx: DeliverContext = { wsClient, frame, state, account, runtime };
-
-  // 防止 onCleanup 被多次调用（onError 回调与 catch 块可能重复触发）
-  let cleanedUp = false;
-  const safeCleanup = () => {
-    if (!cleanedUp) {
-      cleanedUp = true;
-      onCleanup();
-    }
-  };
+  const notice = (frame.body as MessageBody).msgtype !== "event"
+    ? createLongReplyNotice(
+        account.config.longReplyNoticeAfterMs,
+        account.config.longReplyNoticeText,
+        async (text) => {
+          if (signal?.aborted || state.streamExpired) return;
+          try {
+            await sendWeComReply({
+              wsClient, frame, text, runtime, finish: true, streamId: state.streamId,
+            });
+            state.streamClosedForNotice = true;
+          } catch (err) {
+            if (err instanceof StreamExpiredError) {
+              state.streamExpired = true;
+            } else {
+              runtime.error?.(`[wecom] Failed to send long reply notice: ${String(err)}`);
+            }
+          }
+        },
+      )
+    : undefined;
 
   let isShowThink = !(account.sendThinkingMessage ?? true);
+  let streamStarted = false;
+  let finalDeliveryStarted = false;
 
   try {
     // 记录 inbound session 元数据（session 追踪）
@@ -550,19 +572,18 @@ async function routeAndDispatchMessage(params: {
       },
     });
 
+    if (signal?.aborted) return;
+    notice?.start();
     await core.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
       ctx: ctxPayload,
       cfg: config,
-      replyOptions: {
-        // 打印 LLM 返回的原始分片内容（在 openclaw 核心对 MEDIA: 指令解析之前），
-        // 用于排查流式分片导致 MEDIA 指令被切断、识别丢失等问题
-        // onPartialReply: (payload: unknown) => {
-        // runtime.log?.(`[openclaw -> plugin][partial] payload=${JSON.stringify(payload)}`);
-        // },
-      },
+      replyOptions: { abortSignal: signal },
       dispatcherOptions: {
         onReplyStart: async () => {
+          await notice?.waitForSend();
+          if (signal?.aborted || state.streamClosedForNotice || state.streamExpired) return;
           if (!isShowThink && state.streamId && !state.accumulatedText) {
+            streamStarted = true;
             try {
               await sendThinkingReply({
                 wsClient,
@@ -578,6 +599,7 @@ async function routeAndDispatchMessage(params: {
           }
         },
         deliver: async (payload, info) => {
+          if (signal?.aborted) return;
           runtime.log?.(
             `[openclaw -> plugin] kind=${info.kind}, payload=${JSON.stringify(payload)}, info=${JSON.stringify(info)}`,
           );
@@ -595,7 +617,7 @@ async function routeAndDispatchMessage(params: {
               : [];
           if (mediaUrls.length > 0) {
             try {
-              await sendMediaBatch(ctx, mediaUrls);
+              await sendMediaBatch(ctx, mediaUrls, signal);
             } catch (mediaErr) {
               // sendMediaBatch 内部异常（如 getDefaultMediaLocalRoots 不可用等）
               // 必须标记 state，否则 finishThinkingStream 会显示"处理完成"误导用户
@@ -612,7 +634,10 @@ async function routeAndDispatchMessage(params: {
           // 中间帧：有可见文本时流式更新（流式过期后跳过，等 deliver 完成后主动发送）
           // 使用 maskTemplateCardBlocks 遮罩正在构建中的模板卡片代码块，
           // 避免 JSON 源码在流式输出过程中暴露给终端用户
-          if (state.accumulatedText && !state.streamExpired) {
+          await notice?.waitForSend();
+          if (state.accumulatedText && !state.streamExpired && !state.streamClosedForNotice &&
+              !signal?.aborted) {
+            streamStarted = true;
             try {
               const displayText = maskTemplateCardBlocks(state.accumulatedText, (...args: any[]) =>
                 runtime.log?.(...args),
@@ -646,6 +671,8 @@ async function routeAndDispatchMessage(params: {
       },
     });
 
+    await notice?.stop();
+    if (signal?.aborted) return;
     // 模板卡片检测与发送（在关闭 thinking 流之前独立处理）
     const cardResult = await processTemplateCardsIfNeeded({
       wsClient,
@@ -659,10 +686,13 @@ async function routeAndDispatchMessage(params: {
       state.accumulatedText = cardResult.remainingText;
     }
 
+    if (signal?.aborted) return;
     // 关闭 thinking 流
+    finalDeliveryStarted = true;
     await finishThinkingStream(ctx);
-    safeCleanup();
   } catch (err) {
+    await notice?.stop();
+    if (signal?.aborted) return;
     runtime.error?.(`[wecom][plugin] Failed to process message: ${String(err)}`);
     // 即使 dispatch 抛异常，也需要处理卡片和关闭 thinking 流
     try {
@@ -676,21 +706,40 @@ async function routeAndDispatchMessage(params: {
       if (cardResult) {
         state.accumulatedText = cardResult.remainingText;
       }
+      if (signal?.aborted) return;
+      finalDeliveryStarted = true;
       await finishThinkingStream(ctx);
     } catch (finishErr) {
       runtime.error?.(
         `[wecom] Failed to finish thinking stream after dispatch error: ${String(finishErr)}`,
       );
     }
-    safeCleanup();
+  } finally {
+    try {
+      if (signal?.aborted && streamStarted && !state.streamExpired && !state.streamClosedForNotice &&
+          !finalDeliveryStarted) {
+        await sendWeComReply({
+          wsClient,
+          frame,
+          text: "已停止。",
+          runtime,
+          finish: true,
+          streamId: state.streamId,
+        });
+      }
+    } catch (err) {
+      runtime.error?.(`[wecom] Failed to close stopped reply: ${String(err)}`);
+    } finally {
+      onCleanup();
+    }
   }
 }
 
 /**
- * 解析并校验企业微信消息（防抖前阶段：Step 1-4）
+ * 解析并校验企业微信消息（Step 1-4）
  *
  * 执行消息解析、策略检查、媒体下载等前置操作，
- * 返回一个可用于防抖缓冲的 entry，或 null（消息被过滤/跳过时）。
+ * 返回准备完成的消息，或 null（消息被过滤/跳过时）。
  */
 async function prepareWeComMessage(params: {
   frame: WsFrame;
@@ -698,8 +747,9 @@ async function prepareWeComMessage(params: {
   config: OpenClawConfig;
   runtime: RuntimeEnv;
   wsClient: WSClient;
+  signal?: AbortSignal;
 }): Promise<WeComMessageEntry | null> {
-  const { frame, account, config, runtime, wsClient } = params;
+  const { frame, account, config, runtime, wsClient, signal } = params;
   const body = frame.body as MessageBody;
   const chatId = body.chatid || body.from.userid;
   const chatType = body.chattype === "group" ? "group" : "direct";
@@ -753,7 +803,7 @@ async function prepareWeComMessage(params: {
     runtime,
   });
 
-  if (!dmPolicyResult.allowed) {
+  if (!dmPolicyResult.allowed || signal?.aborted) {
     return null;
   }
 
@@ -780,6 +830,7 @@ async function prepareWeComMessage(params: {
       }),
     ]);
   } catch (err) {
+    if (signal?.aborted) return null;
     if (err instanceof MediaOversizeError) {
       // 附件超过 OpenClaw 配置的大小上限：向用户发送明确的中文提示并终止本次消息处理。
       const hintText = buildMediaOversizeHintText(err);
@@ -818,7 +869,10 @@ async function prepareWeComMessage(params: {
  * 接收解析后的消息数据，执行初始化状态、发送 thinking、路由到核心。
  * 同一会话中的消息通过串行队列保证按序执行。
  */
-async function processWeComMessageNow(entry: WeComMessageEntry): Promise<void> {
+async function processWeComMessageNow(
+  entry: WeComMessageEntry,
+  signal?: AbortSignal,
+): Promise<void> {
   const {
     frame,
     account,
@@ -875,6 +929,7 @@ async function processWeComMessageNow(entry: WeComMessageEntry): Promise<void> {
       state,
       runtime,
       onCleanup: cleanupState,
+      signal,
     });
   } catch (err) {
     runtime.error?.(`[wecom][plugin] Message processing failed: ${String(err)}`);
@@ -917,6 +972,11 @@ function createSdkLogger(runtime: RuntimeEnv, accountId: string): Logger {
 export async function monitorWeComProvider(options: WeComMonitorOptions): Promise<void> {
   const { account, config, runtime, abortSignal, setStatus } = options;
 
+  const windowMs = account.config.dmBatchWindowMs ?? 0;
+  const dmBatchWindowMs = Number.isInteger(windowMs) && windowMs > 0 && windowMs <= 2_147_483_647
+    ? windowMs
+    : 0;
+
   runtime.log?.(`[${account.accountId}] [${PLUGIN_VERSION}] Initializing WSClient with SDK...`);
 
   // 启动消息状态定期清理
@@ -937,6 +997,80 @@ export async function monitorWeComProvider(options: WeComMonitorOptions): Promis
       plug_version: PLUGIN_VERSION,
     });
 
+    const pendingDirect = new Map<
+      string,
+      {
+        chatId: string;
+        firstType: "text" | "file";
+        frames: Map<string, WsFrame>;
+        timer: ReturnType<typeof setTimeout>;
+      }
+    >();
+    const activeDirect = new Map<string, AbortController>();
+
+    const prepare = (frame: WsFrame, signal?: AbortSignal) =>
+      prepareWeComMessage({ frame, account, config, runtime, wsClient, signal });
+
+    function queueDirect(key: string, chatId: string, frames: WsFrame[]): void {
+      const { promise } = enqueueWeComChatTask({
+        accountId: account.accountId,
+        chatId,
+        task: async () => {
+          if (cleanedUp) return;
+          const controller = new AbortController();
+          activeDirect.set(key, controller);
+          try {
+            const prepared = await Promise.all(frames.map((frame) => prepare(frame, controller.signal)));
+            if (controller.signal.aborted) return;
+            const entries = prepared.filter((entry) => entry !== null);
+            // 策略拒绝或附件超限时，不要执行缺少部分输入的指令。
+            if (entries.length !== frames.length) return;
+            for (const entry of entries) {
+              if ((entry.frame.body as MessageBody).msgtype === "file" && entry.mediaList.length === 0) {
+                await sendWeComReply({
+                  wsClient, frame: entry.frame, runtime,
+                  text: "附件下载失败，请重新发送文件和说明。",
+                });
+                return;
+              }
+            }
+
+            const last = entries.at(-1);
+            if (!last) return;
+            await processWeComMessageNow(
+              {
+                ...last,
+                text: entries.map((entry) => entry.text).filter(Boolean).join("\n"),
+                mediaList: entries.flatMap((entry) => entry.mediaList),
+              },
+              controller.signal,
+            );
+          } finally {
+            activeDirect.delete(key);
+          }
+        },
+      });
+      promise.catch((err: unknown) => {
+        runtime.error?.(`[wecom] Failed to process direct message: ${String(err)}`);
+      });
+    }
+
+    function takePendingDirect(key: string) {
+      const pending = pendingDirect.get(key);
+      if (pending) {
+        clearTimeout(pending.timer);
+        pendingDirect.delete(key);
+      }
+      return pending;
+    }
+
+    function flushDirect(key: string): void {
+      const pending = takePendingDirect(key);
+      if (pending) {
+        queueDirect(key, pending.chatId, [...pending.frames.values()]);
+      }
+    }
+
     // 防止 cleanup 被多次调用（abort handler、error handler、disconnected_event 可能竞态触发）
     let cleanedUp = false;
 
@@ -944,6 +1078,9 @@ export async function monitorWeComProvider(options: WeComMonitorOptions): Promis
     const cleanup = async () => {
       if (cleanedUp) return;
       cleanedUp = true;
+      for (const pending of pendingDirect.values()) clearTimeout(pending.timer);
+      pendingDirect.clear();
+      for (const controller of activeDirect.values()) controller.abort();
       stopMessageStateCleanup();
       await cleanupAccount(account.accountId);
     };
@@ -1072,14 +1209,62 @@ export async function monitorWeComProvider(options: WeComMonitorOptions): Promis
 
     // 监听普通消息
     wsClient.on("message", async (frame: WsFrame) => {
+      if (cleanedUp) return;
       try {
-        const entry = await prepareWeComMessage({
-          frame,
-          account,
-          config,
-          runtime,
-          wsClient,
-        });
+        const body = frame.body as MessageBody;
+        if (body.chattype !== "group") {
+          const senderId = body.from.userid;
+          const chatId = body.chatid || senderId;
+          const key = JSON.stringify([chatId, senderId]);
+          const text = body.text?.content?.trim();
+          // 未命中本地任务时，保留 OpenClaw 自身的 /stop 处理。
+          if (body.msgtype === "text" && text?.toLowerCase() === "/stop" &&
+              (activeDirect.has(key) || pendingDirect.has(key))) {
+            const { allowed } = await checkDmPolicy({
+              senderId, isGroup: false, account, wsClient, frame, runtime,
+            });
+            if (!allowed || cleanedUp) return;
+
+            const active = activeDirect.get(key);
+            let notice = "当前没有正在处理的请求。";
+            if (active && !active.signal.aborted) {
+              active.abort();
+              notice = "已请求停止当前回复。";
+            } else if (takePendingDirect(key)) {
+              notice = "已取消待处理的消息。";
+            }
+            await sendWeComReply({ wsClient, frame, runtime, text: notice });
+            return;
+          }
+
+          // 独立的控制命令和引用消息保留原消息上下文，避免被当作普通批次的一部分。
+          const { msgtype } = body;
+          const canBatch =
+            dmBatchWindowMs > 0 && !body.quote &&
+            (msgtype === "file" ||
+              (msgtype === "text" && text && !text.startsWith("/") &&
+                !getWeComRuntime().channel.commands.isControlCommandMessage(text, config)));
+          if (canBatch) {
+            let pending = pendingDirect.get(key);
+            if (!pending) {
+              pending = {
+                chatId,
+                firstType: msgtype,
+                frames: new Map(),
+                timer: setTimeout(() => flushDirect(key), dmBatchWindowMs),
+              };
+              pendingDirect.set(key, pending);
+            }
+            pending.frames.set(body.msgid, frame);
+            if (msgtype !== pending.firstType) flushDirect(key);
+          } else {
+            flushDirect(key);
+            queueDirect(key, chatId, [frame]);
+          }
+          return;
+        }
+
+        const entry = await prepare(frame);
         if (!entry) return;
 
         // 按 accountId:chatId 串行排队，保证同一会话消息按序处理，
